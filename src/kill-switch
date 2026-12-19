@@ -43,7 +43,7 @@ load_config() {
 is_yes() { [[ "${1,,}" == @(yes|y|true|1|on) ]]; }
 
 # Split a whitespace/comma separated list into lines.
-words() { tr ', \t' '\n\n\n' <<<"$1" | sed '/^$/d'; }
+words() { sed -E 's/[,[:space:]]+/\n/g' <<<"$1" | sed '/^$/d'; }
 
 join_by() { local IFS="$1"; shift; echo "$*"; }
 
