@@ -1,0 +1,268 @@
+#!/bin/bash
+# kill-switch: nftables-based network kill switch for TUN-mode VPN/proxy clients.
+#
+# Outgoing traffic is dropped unless it goes through an allowed tunnel interface,
+# carries an allowed firewall mark, or is addressed to a local destination
+# (configured networks, directly connected subnets, VPN server endpoints).
+
+set -u
+shopt -s extglob
+
+VERSION="@VERSION@"
+CONFIG="${KILL_SWITCH_CONFIG:-/etc/kill-switch/kill-switch.conf}"
+TABLE="killswitch"
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { echo "kill-switch: $*" >&2; exit 1; }
+log() { logger -t kill-switch -- "$*" 2>/dev/null || true; }
+
+load_config() {
+    # Defaults; the config file overrides them.
+    TUNNEL_INTERFACES=""
+    TUNNEL_NETWORKS=""
+    ALLOW_MARKS=""
+    ALLOW_LOOPBACK_DNAT="yes"
+    ALLOW_NETWORKS=""
+    ALLOW_CONNECTED="yes"
+    CONNECTED_MIN_PREFIX4=16
+    CONNECTED_MIN_PREFIX6=48
+    ALLOW_LOCAL_MULTICAST="yes"
+    ALLOW_DHCP="yes"
+    VPN_ENDPOINTS=""
+    WIREGUARD_AUTO_ENDPOINTS="yes"
+    LOG_DROPS="yes"
+
+    if [[ -r "$CONFIG" ]]; then
+        # shellcheck source=/dev/null
+        . "$CONFIG"
+    elif [[ -e "$CONFIG" ]]; then
+        die "cannot read $CONFIG"
+    fi
+}
+
+is_yes() { [[ "${1,,}" == @(yes|y|true|1|on) ]]; }
+
+# Split a whitespace/comma separated list into lines.
+words() { tr ', \t' '\n\n\n' <<<"$1" | sed '/^$/d'; }
+
+join_by() { local IFS="$1"; shift; echo "$*"; }
+
+# --- ruleset ---------------------------------------------------------------
+
+gen_ruleset() {
+    local nets4=() nets6=() n ifaces=() m
+
+    while read -r n; do
+        if [[ "$n" == *:* ]]; then nets6+=("$n"); else nets4+=("$n"); fi
+    done < <(words "$ALLOW_NETWORKS $TUNNEL_NETWORKS")
+
+    echo "table inet $TABLE {}"
+    echo "delete table inet $TABLE"
+    echo "table inet $TABLE {"
+
+    echo "  set allowed4 { type ipv4_addr; flags interval; auto-merge;"
+    [[ ${#nets4[@]} -gt 0 ]] && echo "    elements = { $(join_by , "${nets4[@]}") }"
+    echo "  }"
+    echo "  set allowed6 { type ipv6_addr; flags interval; auto-merge;"
+    [[ ${#nets6[@]} -gt 0 ]] && echo "    elements = { $(join_by , "${nets6[@]}") }"
+    echo "  }"
+
+    # Filled at runtime by "kill-switch update".
+    echo "  set connected4 { type ipv4_addr; flags interval; auto-merge; }"
+    echo "  set connected6 { type ipv6_addr; flags interval; auto-merge; }"
+    echo "  set endpoints4 { type ipv4_addr . inet_proto . inet_service; }"
+    echo "  set endpoints6 { type ipv6_addr . inet_proto . inet_service; }"
+
+    echo "  chain output {"
+    echo "    type filter hook output priority filter + 10; policy drop;"
+    echo "    oifname \"lo\" accept"
+    echo "    ct state established,related accept"
+
+    while read -r n; do ifaces+=("\"$n\""); done < <(words "$TUNNEL_INTERFACES")
+    [[ ${#ifaces[@]} -gt 0 ]] && echo "    oifname { $(join_by , "${ifaces[@]}") } accept"
+
+    if is_yes "$ALLOW_LOOPBACK_DNAT"; then
+        # TUN clients with auto-redirect DNAT TCP to a local port; the packet keeps
+        # the original output interface, so "oifname lo" does not match it.
+        echo "    ip daddr 127.0.0.0/8 accept"
+        echo "    ip6 daddr ::1 accept"
+        echo "    ct status dnat accept"
+    fi
+
+    while read -r m; do
+        if [[ "$m" == */* ]]; then
+            echo "    meta mark & ${m#*/} == ${m%/*} accept"
+        else
+            echo "    meta mark $m accept"
+        fi
+    done < <(words "$ALLOW_MARKS")
+
+    echo "    ip daddr @allowed4 accept"
+    echo "    ip6 daddr @allowed6 accept"
+    echo "    ip daddr @connected4 accept"
+    echo "    ip6 daddr @connected6 accept"
+    echo "    ip daddr . meta l4proto . th dport @endpoints4 accept"
+    echo "    ip6 daddr . meta l4proto . th dport @endpoints6 accept"
+
+    if is_yes "$ALLOW_LOCAL_MULTICAST"; then
+        # Broadcast and multicast are never routed to the internet.
+        echo "    ip daddr { 255.255.255.255, 224.0.0.0/4 } accept"
+        echo "    ip6 daddr ff00::/8 accept"
+    fi
+    if is_yes "$ALLOW_DHCP"; then
+        echo "    udp sport 68 udp dport 67 accept"
+        echo "    udp sport 546 udp dport 547 accept"
+    fi
+    echo "    ip6 daddr fe80::/10 accept"
+    echo "    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
+
+    is_yes "$LOG_DROPS" && echo "    limit rate 5/minute log prefix \"kill-switch drop: \" level info"
+    echo "    counter drop"
+    echo "  }"
+    echo "}"
+}
+
+# --- runtime sets ------------------------------------------------------------
+
+# Subnets reachable without a gateway (routes in the main table without "via").
+# Prefixes shorter than $2 are ignored: a point-to-point "default dev ppp0"
+# style route would otherwise open the whole internet.
+connected_routes() {
+    ip "$1" route show table main 2>/dev/null | awk -v min="$2" '
+        $1 == "default" || / via / || / nexthop / { next }
+        $1 ~ /^(fe80|ff)/ { next }
+        $1 !~ /\// { print $1; next }
+        { split($1, a, "/"); if (a[2] + 0 >= min) print $1 }
+    ' | sort -u
+}
+
+# VPN endpoints as "addr proto port" lines.
+endpoints() {
+    local e host port proto
+    while read -r e; do
+        proto=udp
+        if [[ "$e" == */@(udp|tcp) ]]; then proto="${e##*/}"; e="${e%/*}"; fi
+        port="${e##*:}"; host="${e%:*}"
+        host="${host#[}"; host="${host%]}"
+        [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] && echo "$host $proto $port"
+    done < <(words "$VPN_ENDPOINTS")
+
+    if is_yes "$WIREGUARD_AUTO_ENDPOINTS" && command -v wg >/dev/null 2>&1; then
+        wg show all endpoints 2>/dev/null | while read -r _ _ e; do
+            [[ -z "$e" || "$e" == "(none)" ]] && continue
+            port="${e##*:}"; host="${e%:*}"
+            host="${host#[}"; host="${host%]}"
+            echo "$host udp $port"
+        done
+    fi
+}
+
+cmd_update() {
+    nft list table inet "$TABLE" >/dev/null 2>&1 || return 0
+
+    local c4=() c6=() e4=() e6=() n host proto port
+    if is_yes "$ALLOW_CONNECTED"; then
+        while read -r n; do c4+=("$n"); done < <(connected_routes -4 "$CONNECTED_MIN_PREFIX4")
+        while read -r n; do c6+=("$n"); done < <(connected_routes -6 "$CONNECTED_MIN_PREFIX6")
+    fi
+    while read -r host proto port; do
+        if [[ "$host" == *:* ]]; then e6+=("$host . $proto . $port"); else e4+=("$host . $proto . $port"); fi
+    done < <(endpoints | sort -u)
+
+    {
+        echo "flush set inet $TABLE connected4"
+        echo "flush set inet $TABLE connected6"
+        echo "flush set inet $TABLE endpoints4"
+        echo "flush set inet $TABLE endpoints6"
+        [[ ${#c4[@]} -gt 0 ]] && echo "add element inet $TABLE connected4 { $(join_by , "${c4[@]}") }"
+        [[ ${#c6[@]} -gt 0 ]] && echo "add element inet $TABLE connected6 { $(join_by , "${c6[@]}") }"
+        [[ ${#e4[@]} -gt 0 ]] && echo "add element inet $TABLE endpoints4 { $(join_by , "${e4[@]}") }"
+        [[ ${#e6[@]} -gt 0 ]] && echo "add element inet $TABLE endpoints6 { $(join_by , "${e6[@]}") }"
+    } | nft -f - || return 1
+
+    log "connected: ${c4[*]:-} ${c6[*]:-}; endpoints: ${e4[*]:-} ${e6[*]:-}"
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_start() {
+    gen_ruleset | nft -f - || die "failed to load the ruleset"
+    cmd_update
+    log "enabled"
+}
+
+cmd_stop() {
+    nft list table inet "$TABLE" >/dev/null 2>&1 || return 0
+    nft delete table inet "$TABLE" && log "disabled"
+}
+
+cmd_check() {
+    gen_ruleset | nft -c -f - && echo "configuration OK"
+}
+
+# Keep the runtime sets in sync with routing changes until killed.
+cmd_watch() {
+    local _
+    cmd_update
+    ip -o monitor route | while IFS= read -r _; do
+        # Coalesce a burst of route events into one update.
+        while IFS= read -r -t 1 _; do :; done
+        cmd_update
+    done
+}
+
+cmd_status() {
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then
+        echo "kill switch: active"
+        local s elems
+        for s in connected4 connected6 endpoints4 endpoints6; do
+            elems=$(nft list set inet "$TABLE" "$s" 2>/dev/null |
+                awk '/elements/ {f=1} f {print} /}/ && f {exit}' |
+                tr -d '\n\t' | sed -E 's/.*elements = \{ ?//; s/ ?\}.*//')
+            printf '%-11s %s\n' "$s:" "${elems:-(none)}"
+        done
+        nft list chain inet "$TABLE" output 2>/dev/null | awk '/counter/ {print "dropped:   " $(NF-3) " packets"}'
+    else
+        echo "kill switch: inactive"
+        return 3
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: kill-switch COMMAND
+
+  start     load the rules and fill the runtime sets
+  stop      remove the rules (traffic flows freely)
+  update    refresh connected subnets and VPN endpoints
+  watch     update on every routing change (used by kill-switch-watch.service)
+  status    show whether the kill switch is active and what it allows
+  check     validate the configuration without loading it
+  print     print the generated nftables ruleset
+  version   print the version
+
+Configuration: $CONFIG
+EOF
+}
+
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        version|--version) echo "kill-switch $VERSION"; return ;;
+        ""|help|-h|--help) usage; return ;;
+    esac
+    load_config
+    case "$cmd" in
+        start)  cmd_start ;;
+        stop)   cmd_stop ;;
+        restart|reload) cmd_start ;;
+        update) cmd_update ;;
+        watch)  cmd_watch ;;
+        status) cmd_status ;;
+        check)  cmd_check ;;
+        print)  gen_ruleset ;;
+        *) usage >&2; return 2 ;;
+    esac
+}
+
+main "$@"

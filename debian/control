@@ -1,0 +1,19 @@
+Source: kill-switch
+Section: net
+Priority: optional
+Maintainer: comargo <comargo@gmail.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/comargo/kill-switch
+Rules-Requires-Root: no
+
+Package: kill-switch
+Architecture: all
+Depends: ${misc:Depends}, bash, nftables, iproute2, systemd
+Recommends: wireguard-tools
+Description: nftables network kill switch for TUN-mode VPN and proxy clients
+ Drops all outgoing traffic unless it goes through the VPN/proxy tunnel,
+ belongs to the VPN client itself, or is addressed to a local destination:
+ configured networks, directly connected subnets and VPN server endpoints.
+ .
+ WireGuard peer endpoints are allowed automatically.

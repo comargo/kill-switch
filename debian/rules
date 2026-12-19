@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/kill-switch PREFIX=/usr DOCDIR=/usr/share/doc/kill-switch
+
+# Never enable or start a kill switch on install: an unreviewed configuration
+# could cut the network. The administrator enables it explicitly.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade kill-switch.service
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade kill-switch-watch.service

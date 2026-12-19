@@ -1,0 +1,18 @@
+[Unit]
+Description=Network kill switch (nftables)
+Documentation=https://github.com/comargo/kill-switch
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+Wants=kill-switch-watch.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/kill-switch start
+ExecReload=/usr/bin/kill-switch start
+ExecStop=/usr/bin/kill-switch stop
+
+[Install]
+WantedBy=multi-user.target

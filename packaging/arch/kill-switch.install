@@ -1,0 +1,15 @@
+post_install() {
+    echo ">>> kill-switch is installed but not enabled."
+    echo ">>> Review /etc/kill-switch/kill-switch.conf, then:"
+    echo ">>>   sudo kill-switch check && sudo systemctl enable --now kill-switch"
+}
+
+post_upgrade() {
+    if systemctl is-active --quiet kill-switch.service; then
+        systemctl try-restart kill-switch.service kill-switch-watch.service
+    fi
+}
+
+pre_remove() {
+    systemctl disable --now kill-switch.service kill-switch-watch.service >/dev/null 2>&1 || true
+}

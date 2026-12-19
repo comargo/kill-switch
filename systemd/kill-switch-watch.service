@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the network kill switch in sync with routing changes
+Documentation=https://github.com/comargo/kill-switch
+PartOf=kill-switch.service
+After=kill-switch.service
+Requisite=kill-switch.service
+
+[Service]
+ExecStart=/usr/bin/kill-switch watch
+Restart=on-failure
+RestartSec=2
+
